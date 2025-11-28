@@ -1,6 +1,8 @@
-from pydantic import BaseModel, Field, validator
+# models/requests.py
+from pydantic import BaseModel, validator
 from typing import Optional, List, Dict, Any
 from enum import Enum
+import json
 
 class TaskType(str, Enum):
     CLASSIFICATION = "classification"
@@ -30,12 +32,11 @@ class TrainRequest(BaseModel):
     task_type: TaskType
     model_type: Optional[str] = None
     target_columns: Optional[Dict[str, str]] = None
-    
+
     @validator('target_columns', pre=True)
     def parse_target_columns(cls, v):
         if isinstance(v, str):
             try:
-                import json
                 return json.loads(v)
             except:
                 return {}

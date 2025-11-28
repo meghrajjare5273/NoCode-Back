@@ -1,302 +1,243 @@
+# main.py
 import os
 import json
 from pathlib import Path
 from typing import List, Dict, Any
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Depends, Request
+import anyio
+import inspect
+from uuid import uuid4
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, BackgroundTasks, Body
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
-from slowapi.errors import RateLimitExceeded
+# slowapi imports are optional now — handled below
 import structlog
 import uvicorn
-
+from pydantic import BaseModel
 from config.settings import settings
 from models.requests import PreprocessRequest, TrainRequest
 from models.responses import UploadResponse, PreprocessResponse, TrainResponse
 from services.file_service import FileService
 from services.preprocessing_service import PreprocessingService
-from services.ml_service import MLService
-from services.ml_service import AsyncMLService  # New async service
+from services.ml_service import MLService, AsyncMLService
 from utils.validators import file_validator, validate_preprocessing_params
-# from auth.security import get_current_user, User, limiter
 from utils.exceptions import (
-    MLPlatformException, mlplatform_exception_handler, 
+    MLPlatformException, mlplatform_exception_handler,
     general_exception_handler, DatasetError, ModelTrainingError, ValidationError, PreprocessingError
 )
+from app.redis_client import redis_client
 
-# Setup logging
-structlog.configure(
-    processors=[
-        structlog.stdlib.filter_by_level,
-        structlog.stdlib.add_logger_name,
-        structlog.stdlib.add_log_level,
-        structlog.processors.TimeStamper(fmt="iso"),
-        structlog.processors.JSONRenderer()
-    ],
-    wrapper_class=structlog.stdlib.BoundLogger,
-    logger_factory=structlog.stdlib.LoggerFactory(),
-    cache_logger_on_first_use=True,
-)
-
+# Logging
+structlog.configure(processors=[structlog.stdlib.filter_by_level, structlog.stdlib.add_log_level,
+                                 structlog.processors.TimeStamper(fmt="iso"), structlog.processors.JSONRenderer() ],
+                    wrapper_class=structlog.stdlib.BoundLogger, logger_factory=structlog.stdlib.LoggerFactory())
 logger = structlog.get_logger()
 
-# Initialize FastAPI app
-app = FastAPI(
-    title="No-Code ML Platform API",
-    description="Backend API for training ML models without code",
-    version="1.0.0"
-)
+app = FastAPI(title="No-Code ML Platform API", description="Backend API for training ML models without code", version="1.0.0")
 
-# Add rate limiter
-# app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+# Optional: rate limiting with slowapi
+# slowapi is not included in requirements.txt by default to avoid redis version conflicts.
+# If slowapi is installed in your environment and compatible, this will enable the handler.
+try:
+    import importlib
+    slowapi_module = importlib.util.find_spec("slowapi")
+    if slowapi_module is not None:
+        from slowapi import _rate_limit_exceeded_handler
+        from slowapi.errors import RateLimitExceeded
+        app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+        logger.info("slowapi loaded: rate limiting enabled")
+    else:
+        logger.warning("slowapi not installed — rate limiting disabled (safe to proceed)")
+except Exception:
+    logger.warning("slowapi not installed — rate limiting disabled (safe to proceed)")
 
-# Add custom exception handlers
+# Platform-level exception handlers
 app.add_exception_handler(MLPlatformException, mlplatform_exception_handler)
 app.add_exception_handler(Exception, general_exception_handler)
 
-# CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
-# Initialize services
+# services
 file_service = FileService()
 preprocessing_service = PreprocessingService()
 ml_service = MLService()
 async_ml_service = AsyncMLService()
 
-# Ensure upload directory exists
+# Ensure upload dir
 os.makedirs(settings.upload_directory, exist_ok=True)
+UPLOAD_DIR = Path(settings.upload_directory).resolve()
+MAX_BYTES = getattr(settings, "max_file_size_mb", 100) * 1024 * 1024
+MAX_FILES_PER_UPLOAD = int(os.getenv("MAX_FILES_PER_UPLOAD", 10))
 
-@app.post("/upload", response_model=UploadResponse)
-# @limiter.limit("10/minute")
-async def upload_files(
-    request: Request,
-    files: List[UploadFile] = File(...),
-    # current_user: User = Depends(get_current_user)
-):
-    """Upload and analyze datasets with enhanced security"""
+# Helper: job keys in redis
+def job_key(job_id: str) -> str:
+    return f"job:{job_id}"
+
+# Train job background function
+async def train_job_async(preprocessed_file: str, task_type: str, model_type: str, target_column: Any, job_id: str):
+    logger.info("Job started", job_id=job_id, file=preprocessed_file)
+    await redis_client.hset(job_key(job_id), mapping={"status": "running", "started_at": anyio.current_time().__str__()})
     try:
-        results = {}
-        
-        for file in files:
-            logger.info(f"Processing file: {file.filename}")
-            # user_id=current_user.user_id)
-            
-            # Enhanced file validation
-            await file_validator.validate_file(file)
-            
-            # Save file
-            file_path = await file_service.save_uploaded_file(file)
-                                                            #    current_user.user_id)
-            
-            # Analyze dataset
-            analysis = file_service.analyze_dataset(file_path)
-            results[file.filename] = analysis
-        
-        logger.info(f"Successfully processed {len(files)} files")
-                    # user_id=current_user.user_id)
-        return UploadResponse(message="Files uploaded successfully", files=results)
-        
+        train_fn = async_ml_service.train_model_async
+        if inspect.iscoroutinefunction(train_fn):
+            result = await train_fn(file_path=preprocessed_file, task_type=task_type, model_type=model_type, target_column=target_column)
+        else:
+            result = await anyio.to_thread.run_sync(train_fn, preprocessed_file, task_type, model_type, target_column)
+        # persist result
+        await redis_client.hset(job_key(job_id), mapping={"status":"completed", "result": json.dumps(result)})
+        logger.info("Job completed", job_id=job_id)
     except Exception as e:
-        logger.error(f"Upload error: {str(e)}", )
-        # user_id=current_user.user_id)
+        logger.error("Job failed", job_id=job_id, error=str(e))
+        await redis_client.hset(job_key(job_id), mapping={"status":"failed", "error": str(e)})
+
+# Pydantic predict request
+class PredictRequest(BaseModel):
+    inputs: Dict[str, Any]
+
+# Endpoints
+@app.post("/upload", response_model=UploadResponse)
+async def upload_files(request: Request, files: List[UploadFile] = File(...)):
+    try:
+        if len(files) > MAX_FILES_PER_UPLOAD:
+            raise HTTPException(status_code=400, detail=f"Max {MAX_FILES_PER_UPLOAD} files allowed per upload")
+        results = {}
+        for upload in files:
+            original_name = Path(upload.filename).name
+            logger.info("Processing file", filename=original_name)
+            # Save + validate (streaming)
+            stored_path = await file_service.save_uploaded_file(upload)
+            # Analyze dataset (async)
+            analysis = await file_service.analyze_dataset(stored_path)
+            results[original_name] = analysis
+        logger.info("Successfully processed files", count=len(files))
+        return UploadResponse(message="Files uploaded successfully", files=results)
+    except Exception as e:
+        logger.error("Upload error", error=str(e))
         if isinstance(e, HTTPException):
             raise e
         raise DatasetError(f"Failed to process uploaded files: {str(e)}")
 
 @app.post("/preprocess", response_model=PreprocessResponse)
-# @limiter.limit("5/minute")
-async def preprocess_data(
-    request: Request,
-    files: List[UploadFile] = File(...),
-    missing_strategy: str = Form(...),
-    scaling: bool = Form(...),
-    encoding: str = Form(...),
-    target_column: str = Form(None),
-    selected_features_json: str = Form(None),
-    # current_user: User = Depends(get_current_user)
-):
-    """Preprocess uploaded datasets with enhanced validation"""
+async def preprocess_data(request: Request, files: List[UploadFile] = File(...), missing_strategy: str = Form(...),
+                          scaling: bool = Form(...), encoding: str = Form(...), target_column: str = Form(None),
+                          selected_features_json: str = Form(None)):
     try:
-        # Validate parameters
         validate_preprocessing_params(missing_strategy, encoding, target_column)
-        
-        # Parse selected features
         selected_features_dict = {}
         if selected_features_json:
             try:
                 selected_features_dict = json.loads(selected_features_json)
             except json.JSONDecodeError:
                 raise ValidationError("Invalid selected_features_json format")
-        
         results = {}
-        
-        for file in files:
-            logger.info(f"Preprocessing file: {file.filename}")
-            # user_id=current_user.user_id)
-            
-            # Validate file
-            await file_validator.validate_file(file)
-            
-            # Save file temporarily
-            file_path = await file_service.save_uploaded_file(file)
-            # current_user.user_id)
-            
-            # Get selected features for this file
-            selected_features = selected_features_dict.get(file.filename, None)
-            
-            # Preprocess
-            preprocessed_path = preprocessing_service.preprocess_dataset(
-                file_path=file_path,
-                missing_strategy=missing_strategy,
-                scaling=scaling,
-                encoding=encoding,
-                target_column=target_column,
-                selected_features=selected_features
-            )
-            
-            results[file.filename] = {"preprocessed_file": preprocessed_path}
-        
-        logger.info(f"Successfully preprocessed {len(files)} files")
-        # user_id=current_user.user_id)
+        for upload in files:
+            original_name = Path(upload.filename).name
+            logger.info("Preprocessing file", filename=original_name)
+            # save
+            saved_path = await file_service.save_uploaded_file(upload)
+            selected_features = selected_features_dict.get(original_name)
+            preprocessed_path = await anyio.to_thread.run_sync(preprocessing_service.preprocess_dataset,
+                                                                saved_path, missing_strategy, scaling, encoding, target_column, selected_features)
+            # Optionally register mapping in redis
+            await redis_client.hset("file_metadata", Path(preprocessed_path).name, original_name)
+            results[original_name] = {"preprocessed_file": preprocessed_path}
+        logger.info("Successfully preprocessed files", count=len(files))
         return PreprocessResponse(message="Preprocessing completed", files=results)
-        
     except Exception as e:
-        logger.error(f"Preprocessing error: {str(e)}")
-        # user_id=current_user.user_id)
+        logger.error("Preprocessing error", error=str(e))
         if isinstance(e, (HTTPException, MLPlatformException)):
             raise e
         raise PreprocessingError(f"Preprocessing failed: {str(e)}")
 
-@app.post("/train", response_model=TrainResponse)
-# @limiter.limit("3/minute")
-async def train_models(
-    request: Request,
-    preprocessed_filenames: List[str] = Form(...),
-    target_column: str = Form(None),
-    task_type: str = Form(...),
-    model_type: str = Form(None),
-    # current_user: User = Depends(get_current_user)
-):
-    """Train ML models asynchronously with enhanced error handling"""
+@app.post("/train")
+async def train_models(request: Request, background_tasks: BackgroundTasks,
+                       preprocessed_filenames: List[str] = Form(...), target_column: str = Form(None),
+                       task_type: str = Form(...), model_type: str = Form(None)):
     try:
-        # Parse target columns
         target_columns = {}
         if target_column:
             try:
                 target_columns = json.loads(target_column)
             except json.JSONDecodeError:
                 target_columns = {}
-        
-        results = {}
-        
+        returned_jobs = []
         for preprocessed_file in preprocessed_filenames:
-            logger.info(f"Training model on: {preprocessed_file}")
-                        #  user_id=current_user.user_id)
-            
-            if not os.path.exists(preprocessed_file):
-                raise ModelTrainingError(f"Preprocessed file not found: {preprocessed_file}")
-            
-            # Get target column for this file
-            filename = os.path.basename(preprocessed_file).replace("preprocessed_", "")
-            file_target = target_columns.get(filename, target_column if isinstance(target_column, str) else None)
-            
-            # Train model asynchronously
-            result = await async_ml_service.train_model_async(
-                file_path=preprocessed_file,
-                task_type=task_type,
-                model_type=model_type,
-                target_column=file_target
-            )
-            
-            results[preprocessed_file] = result
-        
-        logger.info(f"Successfully trained models on {len(preprocessed_filenames)} files")
-        # user_id=current_user.user_id)
-        return TrainResponse(message="Training completed")
-    # results=results)
-        
+            resolved_path = Path(preprocessed_file)
+            if not resolved_path.exists():
+                # try resolve via redis file_metadata map
+                mapped = await redis_client.hget("file_metadata", Path(preprocessed_file).name)
+                if mapped:
+                    # find stored name
+                    resolved_path = Path(settings.upload_directory) / preprocessed_file
+                else:
+                    raise ModelTrainingError(f"Preprocessed file not found: {preprocessed_file}")
+            filename = resolved_path.name
+            if filename.startswith("preprocessed_"):
+                filename_no_prefix = filename[len("preprocessed_"):]
+            else:
+                filename_no_prefix = filename
+            file_target = target_columns.get(filename_no_prefix, target_column if isinstance(target_column, str) else None)
+            job_id = uuid4().hex
+            await redis_client.hset(job_key(job_id), mapping={"status":"pending", "file": str(resolved_path)})
+            background_tasks.add_task(train_job_async, str(resolved_path), task_type, model_type, file_target, job_id)
+            returned_jobs.append({"file": str(resolved_path), "job_id": job_id})
+        logger.info("Training jobs scheduled", count=len(returned_jobs))
+        return JSONResponse(content={"message":"Training started", "jobs": returned_jobs})
     except Exception as e:
-        logger.error(f"Training error: {str(e)}")
-        # user_id=current_user.user_id)
+        logger.error("Training scheduling error", error=str(e))
         if isinstance(e, (HTTPException, MLPlatformException)):
             raise e
-        raise ModelTrainingError(f"Model training failed: {str(e)}")
+        raise ModelTrainingError(f"Model training scheduling failed: {str(e)}")
 
-# New prediction endpoint
+@app.get("/jobs/{job_id}")
+async def get_job_status(job_id: str):
+    data = await redis_client.hgetall(job_key(job_id))
+    if not data:
+        raise HTTPException(status_code=404, detail="Job not found")
+    # parse result if present
+    if "result" in data:
+        try:
+            data["result"] = json.loads(data["result"])
+        except Exception:
+            pass
+    return data
+
 @app.post("/models/{model_id}/predict")
-# @limiter.limit("20/minute")
-async def predict(
-    request: Request,
-    model_id: str,
-    data: Dict[str, Any],
-    # current_user: User = Depends(get_current_user)
-):
-    """Make predictions using trained model"""
+async def predict(request: Request, model_id: str, payload: PredictRequest = Body(...)):
     try:
-        model_path = Path(settings.upload_directory) / f"trained_model_{model_id}.pkl"
+        safe_model_id = Path(model_id).name
+        model_filename = f"trained_model_{safe_model_id}.pkl"
+        model_path = UPLOAD_DIR / model_filename
         if not model_path.exists():
             raise HTTPException(status_code=404, detail="Model not found")
-        
-        # Load model and make prediction
-        result = await async_ml_service.predict_async(model_path, data)
-        
-        logger.info(f"Prediction made for model {model_id}")
-        # user_id=current_user.user_id)
-        return result
-        
+        logger.info("Prediction requested", model_id=safe_model_id, input_keys=list(payload.inputs.keys()))
+        result = await async_ml_service.predict_async(model_path, payload.inputs)
+        logger.info("Prediction completed", model_id=safe_model_id)
+        return {"result": result}
     except Exception as e:
-        logger.error(f"Prediction error: {str(e)}")
-        # user_id=current_user.user_id)
+        logger.error("Prediction error", error=str(e))
         if isinstance(e, HTTPException):
             raise e
         raise ModelTrainingError(f"Prediction failed: {str(e)}")
 
 @app.get("/download-model/{filename}")
-async def download_model(
-    filename: str,
-    # current_user: User = Depends(get_current_user)
-):
-    """Download trained model file with user authorization"""
+async def download_model(filename: str):
     try:
-        model_filename = f"trained_model_{filename.replace('.csv', '')}.pkl"
-        model_path = Path(settings.upload_directory) / model_filename
-        
+        raw = Path(filename).name
+        name_no_csv = raw.replace(".csv", "")
+        model_candidate_name = f"trained_model_{name_no_csv}.pkl"
+        model_path = UPLOAD_DIR / model_candidate_name
         if not model_path.exists():
             raise HTTPException(status_code=404, detail="Model file not found")
-        
-        return FileResponse(
-            path=model_path,
-            filename=model_filename,
-            media_type='application/octet-stream'
-        )
-        
+        return FileResponse(path=str(model_path), filename=model_path.name, media_type='application/octet-stream')
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Model download error: {str(e)}")
-        # user_id=current_user.user_id)
+        logger.error("Model download error", error=str(e))
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/health")
 async def health_check():
-    """Health check endpoint"""
-    return {
-        "status": "healthy",
-        "message": "No-Code ML Platform API is running",
-        "version": "1.0.0",
-        "timestamp": "2025-08-19T10:17:00Z"
-    }
+    return {"status":"healthy", "message":"No-Code ML Platform API is running", "version":"1.0.0", "timestamp": anyio.current_time().__str__()}
 
 if __name__ == "__main__":
-    uvicorn.run(
-        app,
-        host=settings.api_host,
-        port=settings.api_port,
-        reload=settings.debug
-    )
+    uvicorn.run(app, host=settings.api_host, port=settings.api_port, reload=settings.debug)
